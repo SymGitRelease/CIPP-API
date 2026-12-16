@@ -11,6 +11,8 @@ function Invoke-ExecCustomRole {
     $Table = Get-CippTable -tablename 'CustomRoles'
     $AccessRoleGroupTable = Get-CippTable -tablename 'AccessRoleGroups'
     $AccessIPRangeTable = Get-CippTable -tablename 'AccessIPRanges'
+    # PartitionKey = tenant id, RowKey = role: CRAFT grants the role to a user whose token from that tenant carries it as an app role
+    $AppRoleTable = Get-CippTable -tablename 'allowedAppRoles'
     $Action = $Request.Query.Action ?? $Request.Body.Action
 
     $CippRolesJson = Join-Path -Path $env:CIPPRootPath -ChildPath 'Config\cipp-roles.json'
@@ -29,9 +31,47 @@ function Invoke-ExecCustomRole {
     # Set when an action changes which Entra group maps to a role - that invalidates every
     # user's cached role resolution, not just the scope rules.
     $AccessGroupChanged = $false
+    $StatusCode = [HttpStatusCode]::OK
 
     switch ($Action) {
         'AddUpdate' {
+            # Tenant entries are stored as customerIds and groups as {type, value, label}; a role naming
+            # an unknown tenant or group is refused before anything is written.
+            $RoleTenantEntries = @{}
+            if ($Request.Body.RoleName -notin $DefaultRoles.PSObject.Properties.Name) {
+                $TenantList = Get-Tenants -IncludeErrors
+                $TenantGroups = @(Get-TenantGroups)
+                $Unresolved = [System.Collections.Generic.List[string]]::new()
+                foreach ($Field in @('AllowedTenants', 'BlockedTenants')) {
+                    $Entries = [System.Collections.Generic.List[object]]::new()
+                    foreach ($Entry in @($Request.Body.$Field)) {
+                        if ($null -eq $Entry) { continue }
+                        if ($Entry -isnot [string] -and $Entry.type -eq 'Group') {
+                            $Group = $TenantGroups.Where({ $_.Id -eq $Entry.value }, 'First')[0]
+                            if ($Group) {
+                                $Entries.Add([PSCustomObject]@{ type = 'Group'; value = $Group.Id; label = $Entry.label ?? $Group.Name })
+                            } else {
+                                $Unresolved.Add("$($Field): tenant group '$($Entry.label ?? $Entry.value)'")
+                            }
+                        } elseif ($Entry -is [string] -and $Entry -eq 'AllTenants') {
+                            if ($Field -eq 'AllowedTenants') { $Entries.Add('AllTenants') } else { $Unresolved.Add("$($Field): 'AllTenants'") }
+                        } else {
+                            $TenantId = @(Expand-CippScopeTenantItem -Items @($Entry) -Kind 'allowed' -Tenants $TenantList)[0]
+                            if ($TenantId) {
+                                if ($Entries -notcontains $TenantId) { $Entries.Add($TenantId) }
+                            } else {
+                                $Unresolved.Add("$($Field): '$(if ($Entry -is [string]) { $Entry } else { $Entry.label ?? $Entry.value ?? ($Entry | ConvertTo-Json -Compress -Depth 3) })'")
+                            }
+                        }
+                    }
+                    $RoleTenantEntries[$Field] = $Entries
+                }
+                if ($Unresolved.Count -gt 0) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
+                    $Body = @{ Results = "Custom role $($Request.Body.RoleName) was not saved. These entries match no known tenant or tenant group: $($Unresolved -join '; ')" }
+                    break
+                }
+            }
             try {
                 $Results = [System.Collections.Generic.List[string]]::new()
                 Write-LogMessage -headers $Request.Headers -API 'ExecCustomRole' -message "Saved custom role $($Request.Body.RoleName)" -Sev 'Info'
@@ -87,9 +127,11 @@ function Invoke-ExecCustomRole {
                         'RowKey'               = "$($Request.Body.RoleName.ToLower())"
                         'Permissions'          = "$($Request.Body.Permissions | ConvertTo-Json -Compress)"
                         'PermissionRules'      = "$($PermissionRules | ConvertTo-Json -Compress -Depth 5)"
-                        'AllowedTenants'       = "$($Request.Body.AllowedTenants | ConvertTo-Json -Compress)"
-                        'BlockedTenants'       = "$($Request.Body.BlockedTenants | ConvertTo-Json -Compress)"
+                        'AllowedTenants'       = ConvertTo-Json -InputObject @($RoleTenantEntries.AllowedTenants) -Compress -Depth 5
+                        'BlockedTenants'       = ConvertTo-Json -InputObject @($RoleTenantEntries.BlockedTenants) -Compress -Depth 5
                         'BlockedEndpoints'     = "$($Request.Body.BlockedEndpoints | ConvertTo-Json -Compress)"
+                        'BlockAllTenants'      = [bool]$Request.Body.BlockAllTenants
+                        'BlockTenantGroups'    = [bool]$Request.Body.BlockTenantGroups
                         'AllowedRolesTemplate' = "$($Request.Body.AllowedRolesTemplate | ConvertTo-Json -Compress)"
                     }
                     Add-CIPPAzDataTableEntity @Table -Entity $Role -Force | Out-Null
@@ -114,6 +156,54 @@ function Invoke-ExecCustomRole {
                         Remove-CIPPAzDataTableEntity -Force @AccessIPRangeTable -Entity $ExistingIPRange
                         if ($Request.Body.RoleName -ne 'superadmin') {
                             $Results.Add("IP ranges removed from '$($Request.Body.RoleName)' role.")
+                        }
+                    }
+                }
+                $RoleKey = $Request.Body.RoleName.ToLower()
+                $AppRoleTenants = @(foreach ($Tenant in @($Request.Body.AppRoleTenants)) {
+                        $TenantId = [string]($Tenant.value ?? $Tenant)
+                        if ($TenantId -as [guid]) {
+                            $TenantId.ToLower()
+                        } elseif ($TenantId) {
+                            $Results.Add("Ignored app role tenant '$TenantId': not a tenant ID")
+                        }
+                    })
+                $ExistingAppRoleRows = @(Get-CIPPAzDataTableEntity @AppRoleTable -Filter "RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $RoleKey)'").Where({ $_ })
+                foreach ($Row in $ExistingAppRoleRows) {
+                    if ($AppRoleTenants -notcontains $Row.PartitionKey) {
+                        Remove-CIPPAzDataTableEntity -Force @AppRoleTable -Entity $Row
+                        $AccessGroupChanged = $true
+                    }
+                }
+                foreach ($TenantId in $AppRoleTenants) {
+                    if (@($ExistingAppRoleRows.PartitionKey) -notcontains $TenantId) {
+                        Add-CIPPAzDataTableEntity @AppRoleTable -Entity @{ PartitionKey = $TenantId; RowKey = $RoleKey } -Force | Out-Null
+                        $AccessGroupChanged = $true
+                    }
+                }
+                if ($AppRoleTenants.Count -gt 0) {
+                    # The role must exist as an app role on the SSO app registration before any tenant can assign it
+                    $SSOAppId = [Environment]::GetEnvironmentVariable('WEBSITE_AUTH_CLIENT_ID')
+                    try {
+                        if (-not $SSOAppId) { throw 'no SSO app is configured on this instance' }
+                        $SSOApp = New-GraphGetRequest -uri "https://graph.microsoft.com/v1.0/applications(appId='$SSOAppId')?`$select=id,appRoles" -NoAuthCheck $true -AsApp $true
+                        if (@($SSOApp.appRoles.value) -notcontains $RoleKey) {
+                            $AppRoles = @(
+                                @($SSOApp.appRoles)
+                                @{ id = [guid]::NewGuid().ToString(); allowedMemberTypes = @('User'); displayName = "CIPP $RoleKey"; description = "Grants the CIPP role '$RoleKey'"; value = $RoleKey; isEnabled = $true }
+                            )
+                            $null = New-GraphPOSTRequest -uri "https://graph.microsoft.com/v1.0/applications/$($SSOApp.id)" -body (ConvertTo-Json -Depth 5 -Compress -InputObject @{ appRoles = $AppRoles }) -type PATCH -NoAuthCheck $true -AsApp $true
+                            $Results.Add("App role '$RoleKey' added to the SSO app registration.")
+                        }
+                    } catch {
+                        $Results.Add("Could not add app role '$RoleKey' to the SSO app registration ($($_.Exception.Message)). Add an app role with the value '$RoleKey' to it manually.")
+                    }
+                    $Results.Add("Users assigned the '$RoleKey' app role in tenant(s) $($AppRoleTenants -join ', ') receive this role.")
+                    $SignInTenants = [Environment]::GetEnvironmentVariable('WEBSITE_AUTH_AAD_ALLOWED_TENANTS')
+                    if ($SignInTenants) {
+                        $Blocked = @($AppRoleTenants.Where({ ($SignInTenants -split ',') -notcontains $_ }))
+                        if ($Blocked.Count -gt 0) {
+                            $Results.Add("Tenant(s) $($Blocked -join ', ') cannot sign in until they are added to the restricted multi-tenant list in the SSO settings.")
                         }
                     }
                 }
@@ -144,6 +234,7 @@ function Invoke-ExecCustomRole {
             } catch {
                 Write-Warning "Failed to save custom role $($Request.Body.RoleName): $($_.Exception.Message)"
                 Write-Warning $_.InvocationInfo.PositionMessage
+                Write-LogMessage -headers $Request.Headers -API 'ExecCustomRole' -tenant 'Global' -message "Failed to save custom role $($Request.Body.RoleName): $($_.Exception.Message)" -Sev 'Error' -LogData (Get-CippException -Exception $_)
                 $Body = @{Results = "Failed to save custom role $($Request.Body.RoleName)" }
             }
         }
@@ -174,6 +265,8 @@ function Invoke-ExecCustomRole {
                     'AllowedTenants'       = $ExistingRole.AllowedTenants
                     'BlockedTenants'       = $ExistingRole.BlockedTenants
                     'BlockedEndpoints'     = $ExistingRole.BlockedEndpoints
+                    'BlockAllTenants'      = [bool]$ExistingRole.BlockAllTenants
+                    'BlockTenantGroups'    = [bool]$ExistingRole.BlockTenantGroups
                     'AllowedRolesTemplate' = $ExistingRole.AllowedRolesTemplate
                 }
                 Add-CIPPAzDataTableEntity @Table -Entity $NewRole -Force | Out-Null
@@ -192,6 +285,7 @@ function Invoke-ExecCustomRole {
             } catch {
                 Write-Warning "Failed to clone custom role $($Request.Body.RoleName): $($_.Exception.Message)"
                 Write-Warning $_.InvocationInfo.PositionMessage
+                Write-LogMessage -headers $Request.Headers -API 'ExecCustomRole' -tenant 'Global' -message "Failed to clone custom role $($Request.Body.RoleName): $($_.Exception.Message)" -Sev 'Error' -LogData (Get-CippException -Exception $_)
                 $Body = @{Results = "Failed to clone custom role $($Request.Body.RoleName)" }
             }
         }
@@ -208,6 +302,10 @@ function Invoke-ExecCustomRole {
             if ($AccessIPRange) {
                 Remove-CIPPAzDataTableEntity -Force @AccessIPRangeTable -Entity $AccessIPRange
             }
+            foreach ($Row in @(Get-CIPPAzDataTableEntity @AppRoleTable -Filter "RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $Request.Body.RoleName.ToLower())'").Where({ $_ })) {
+                Remove-CIPPAzDataTableEntity -Force @AppRoleTable -Entity $Row
+                $AccessGroupChanged = $true
+            }
             $Body = @{Results = 'Custom role deleted' }
             Write-LogMessage -headers $Request.Headers -API 'ExecCustomRole' -message "Deleted custom role $($Request.Body.RoleName)" -Sev 'Info'
         }
@@ -221,134 +319,140 @@ function Invoke-ExecCustomRole {
             }
         }
         default {
-            $Body = Get-CIPPAzDataTableEntity @Table | Sort-Object -Property RowKey
+            # Built-in roles are listed even with no custom roles, so the role form never loads one without its mappings
+            $Body = @(Get-CIPPAzDataTableEntity @Table | Sort-Object -Property RowKey)
             $EntraRoleGroups = Get-CIPPAzDataTableEntity @AccessRoleGroupTable
             $AccessIPRanges = Get-CIPPAzDataTableEntity @AccessIPRangeTable
-            if (!$Body) {
-                $Body = @(
-                    @{
-                        RowKey = 'No custom roles found'
-                    }
-                )
-            } else {
-                # One-time migration: rows saved before the rules format gain concrete-string
-                # rules (behavior-preserving, Include = explicit values). Runs here because
-                # this superadmin-only list action is hit whenever roles are managed.
-                foreach ($Role in $Body) {
-                    if ($Role.PSObject.Properties.Name -notcontains 'PermissionRules' -or [string]::IsNullOrWhiteSpace($Role.PermissionRules)) {
-                        try {
-                            $RulesJson = ConvertTo-CippPermissionRules -Permissions $Role.Permissions | ConvertTo-Json -Compress -Depth 5
-                            if ($Role.PSObject.Properties.Name -contains 'PermissionRules') {
-                                $Role.PermissionRules = $RulesJson
-                            } else {
-                                $Role | Add-Member -NotePropertyName PermissionRules -NotePropertyValue $RulesJson
-                            }
-                            Add-CIPPAzDataTableEntity @Table -Entity $Role -Force | Out-Null
-                            Write-LogMessage -headers $Request.Headers -API 'ExecCustomRole' -message "Migrated custom role $($Role.RowKey) to permission rules format" -Sev 'Info'
-                        } catch {
-                            Write-Warning "Failed to migrate custom role $($Role.RowKey) to permission rules: $($_.Exception.Message)"
-                        }
-                    }
-                }
-                $CustomRoles = foreach ($Role in $Body) {
+            $AppRoleRows = @(Get-CIPPAzDataTableEntity @AppRoleTable)
+            # One-time migration: rows saved before the rules format gain concrete-string
+            # rules (behavior-preserving, Include = explicit values). Runs here because
+            # this superadmin-only list action is hit whenever roles are managed.
+            foreach ($Role in $Body) {
+                if ($Role.PSObject.Properties.Name -notcontains 'PermissionRules' -or [string]::IsNullOrWhiteSpace($Role.PermissionRules)) {
                     try {
-                        $Role.Permissions = $Role.Permissions | ConvertFrom-Json
+                        $RulesJson = ConvertTo-CippPermissionRules -Permissions $Role.Permissions | ConvertTo-Json -Compress -Depth 5
+                        if ($Role.PSObject.Properties.Name -contains 'PermissionRules') {
+                            $Role.PermissionRules = $RulesJson
+                        } else {
+                            $Role | Add-Member -NotePropertyName PermissionRules -NotePropertyValue $RulesJson
+                        }
+                        Add-CIPPAzDataTableEntity @Table -Entity $Role -Force | Out-Null
+                        Write-LogMessage -headers $Request.Headers -API 'ExecCustomRole' -message "Migrated custom role $($Role.RowKey) to permission rules format" -Sev 'Info'
                     } catch {
-                        $Role.Permissions = @()
+                        Write-Warning "Failed to migrate custom role $($Role.RowKey) to permission rules: $($_.Exception.Message)"
+                        Write-LogMessage -headers $Request.Headers -API 'ExecCustomRole' -tenant 'Global' -message "Failed to migrate custom role $($Role.RowKey) to permission rules: $($_.Exception.Message)" -Sev 'Error' -LogData (Get-CippException -Exception $_)
                     }
-                    if ($Role.PermissionRules) {
-                        try {
-                            $Role.PermissionRules = $Role.PermissionRules | ConvertFrom-Json
-                        } catch {
-                            $Role.PermissionRules = $null
-                        }
-                    } else {
-                        $Role | Add-Member -NotePropertyName PermissionRules -NotePropertyValue $null -Force
-                    }
-                    if ($Role.AllowedTenants) {
-                        try {
-                            $Role.AllowedTenants = @($Role.AllowedTenants | ConvertFrom-Json)
-                        } catch {
-                            $Role.AllowedTenants = @()
-                        }
-                    } else {
-                        $Role | Add-Member -NotePropertyName AllowedTenants -NotePropertyValue @() -Force
-                    }
-                    if ($Role.BlockedTenants) {
-                        try {
-                            $Role.BlockedTenants = @($Role.BlockedTenants | ConvertFrom-Json)
-                        } catch {
-                            $Role.BlockedTenants = @()
-                        }
-                    } else {
-                        $Role | Add-Member -NotePropertyName BlockedTenants -NotePropertyValue @() -Force
-                    }
-                    if ($Role.BlockedEndpoints) {
-                        try {
-                            $Role.BlockedEndpoints = @($Role.BlockedEndpoints | ConvertFrom-Json)
-                        } catch {
-                            $Role.BlockedEndpoints = @()
-                        }
-                    } else {
-                        $Role | Add-Member -NotePropertyName BlockedEndpoints -NotePropertyValue @() -Force
-                    }
-                    if ($Role.AllowedRolesTemplate) {
-                        try {
-                            $Role.AllowedRolesTemplate = $Role.AllowedRolesTemplate | ConvertFrom-Json
-                        } catch {
-                            $Role.AllowedRolesTemplate = $null
-                        }
-                    } else {
-                        $Role | Add-Member -NotePropertyName AllowedRolesTemplate -NotePropertyValue $null -Force
-                    }
-                    $EntraRoleGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey
-                    if ($EntraRoleGroup) {
-                        $EntraGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey | Select-Object @{Name = 'label'; Expression = { $_.GroupName } }, @{Name = 'value'; Expression = { $_.GroupId } }
-
-                        $Role | Add-Member -NotePropertyName EntraGroup -NotePropertyValue $EntraGroup -Force
-                    }
-                    # Load IP ranges from separate table
-                    $IPRangeEntity = $AccessIPRanges | Where-Object -Property RowKey -EQ $Role.RowKey
-                    if ($IPRangeEntity) {
-                        try {
-                            $IPRanges = @($IPRangeEntity.IPRanges | ConvertFrom-Json)
-                        } catch {
-                            $IPRanges = @()
-                        }
-                        $Role | Add-Member -NotePropertyName IPRange -NotePropertyValue $IPRanges -Force
-                    } else {
-                        $Role | Add-Member -NotePropertyName IPRange -NotePropertyValue @() -Force
-                    }
-                    $Role
                 }
-                $DefaultRoles = foreach ($DefaultRole in $DefaultRoles.PSObject.Properties.Name) {
-                    $Role = @{
-                        RowKey           = $DefaultRole
-                        Permissions      = $DefaultRoles.$DefaultRole
-                        AllowedTenants   = @('AllTenants')
-                        BlockedTenants   = @()
-                        BlockedEndpoints = @()
-                    }
-                    $EntraRoleGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey
-                    if ($EntraRoleGroup) {
-                        $Role.EntraGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey | Select-Object @{Name = 'label'; Expression = { $_.GroupName } }, @{Name = 'value'; Expression = { $_.GroupId } }
-                    }
-                    # Load IP ranges from separate table
-                    $IPRangeEntity = $AccessIPRanges | Where-Object -Property RowKey -EQ $DefaultRole
-                    if ($IPRangeEntity) {
-                        try {
-                            $IPRanges = @($IPRangeEntity.IPRanges | ConvertFrom-Json)
-                        } catch {
-                            $IPRanges = @()
-                        }
-                        $Role.IPRange = $IPRanges
-                    } else {
-                        $Role.IPRange = @()
-                    }
-                    $Role
-                }
-                $Body = @($DefaultRoles + $CustomRoles)
             }
+            $TenantList = Get-Tenants -IncludeErrors
+            $CustomRoles = foreach ($Role in $Body) {
+                try {
+                    $Role.Permissions = $Role.Permissions | ConvertFrom-Json
+                } catch {
+                    $Role.Permissions = @()
+                }
+                if ($Role.PermissionRules) {
+                    try {
+                        $Role.PermissionRules = $Role.PermissionRules | ConvertFrom-Json
+                    } catch {
+                        $Role.PermissionRules = $null
+                    }
+                } else {
+                    $Role | Add-Member -NotePropertyName PermissionRules -NotePropertyValue $null -Force
+                }
+                if ($Role.AllowedTenants) {
+                    try {
+                        # Legacy domain and object entries are handed to the editor as customerIds, which it can display
+                        $Role.AllowedTenants = @(foreach ($Entry in @($Role.AllowedTenants | ConvertFrom-Json)) {
+                                if ($Entry -isnot [string] -and $Entry.type -eq 'Group') { $Entry; continue }
+                                @(Expand-CippScopeTenantItem -Items @($Entry) -Kind 'allowed' -Tenants $TenantList)[0] ?? $Entry
+                            })
+                    } catch {
+                        $Role.AllowedTenants = @()
+                    }
+                } else {
+                    $Role | Add-Member -NotePropertyName AllowedTenants -NotePropertyValue @() -Force
+                }
+                if ($Role.BlockedTenants) {
+                    try {
+                        # Legacy domain and object entries are handed to the editor as customerIds, which it can display
+                        $Role.BlockedTenants = @(foreach ($Entry in @($Role.BlockedTenants | ConvertFrom-Json)) {
+                                if ($Entry -isnot [string] -and $Entry.type -eq 'Group') { $Entry; continue }
+                                @(Expand-CippScopeTenantItem -Items @($Entry) -Kind 'allowed' -Tenants $TenantList)[0] ?? $Entry
+                            })
+                    } catch {
+                        $Role.BlockedTenants = @()
+                    }
+                } else {
+                    $Role | Add-Member -NotePropertyName BlockedTenants -NotePropertyValue @() -Force
+                }
+                if ($Role.BlockedEndpoints) {
+                    try {
+                        $Role.BlockedEndpoints = @($Role.BlockedEndpoints | ConvertFrom-Json)
+                    } catch {
+                        $Role.BlockedEndpoints = @()
+                    }
+                } else {
+                    $Role | Add-Member -NotePropertyName BlockedEndpoints -NotePropertyValue @() -Force
+                }
+                if ($Role.AllowedRolesTemplate) {
+                    try {
+                        $Role.AllowedRolesTemplate = $Role.AllowedRolesTemplate | ConvertFrom-Json
+                    } catch {
+                        $Role.AllowedRolesTemplate = $null
+                    }
+                } else {
+                    $Role | Add-Member -NotePropertyName AllowedRolesTemplate -NotePropertyValue $null -Force
+                }
+                $EntraRoleGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey
+                if ($EntraRoleGroup) {
+                    $EntraGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey | Select-Object @{Name = 'label'; Expression = { $_.GroupName } }, @{Name = 'value'; Expression = { $_.GroupId } }
+
+                    $Role | Add-Member -NotePropertyName EntraGroup -NotePropertyValue $EntraGroup -Force
+                }
+                # Load IP ranges from separate table
+                $IPRangeEntity = $AccessIPRanges | Where-Object -Property RowKey -EQ $Role.RowKey
+                if ($IPRangeEntity) {
+                    try {
+                        $IPRanges = @($IPRangeEntity.IPRanges | ConvertFrom-Json)
+                    } catch {
+                        $IPRanges = @()
+                    }
+                    $Role | Add-Member -NotePropertyName IPRange -NotePropertyValue $IPRanges -Force
+                } else {
+                    $Role | Add-Member -NotePropertyName IPRange -NotePropertyValue @() -Force
+                }
+                $Role | Add-Member -NotePropertyName AppRoleTenants -NotePropertyValue @(foreach ($Row in $AppRoleRows) { if ($Row.RowKey -eq $Role.RowKey) { $Row.PartitionKey } }) -Force
+                $Role
+            }
+            $DefaultRoles = foreach ($DefaultRole in $DefaultRoles.PSObject.Properties.Name) {
+                $Role = @{
+                    RowKey           = $DefaultRole
+                    Permissions      = $DefaultRoles.$DefaultRole
+                    AllowedTenants   = @('AllTenants')
+                    BlockedTenants   = @()
+                    BlockedEndpoints = @()
+                }
+                $EntraRoleGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey
+                if ($EntraRoleGroup) {
+                    $Role.EntraGroup = $EntraRoleGroups | Where-Object -Property RowKey -EQ $Role.RowKey | Select-Object @{Name = 'label'; Expression = { $_.GroupName } }, @{Name = 'value'; Expression = { $_.GroupId } }
+                }
+                # Load IP ranges from separate table
+                $IPRangeEntity = $AccessIPRanges | Where-Object -Property RowKey -EQ $DefaultRole
+                if ($IPRangeEntity) {
+                    try {
+                        $IPRanges = @($IPRangeEntity.IPRanges | ConvertFrom-Json)
+                    } catch {
+                        $IPRanges = @()
+                    }
+                    $Role.IPRange = $IPRanges
+                } else {
+                    $Role.IPRange = @()
+                }
+                $Role.AppRoleTenants = @(foreach ($Row in $AppRoleRows) { if ($Row.RowKey -eq $DefaultRole) { $Row.PartitionKey } })
+                $Role
+            }
+            $Body = @($DefaultRoles + $CustomRoles)
         }
     }
 
@@ -368,7 +472,7 @@ function Invoke-ExecCustomRole {
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = $StatusCode
             Body       = $Body
         })
 }

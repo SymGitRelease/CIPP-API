@@ -12,6 +12,7 @@ BeforeAll {
 
     function Set-CIPPAsyncDeploymentStep { param($JobId, $Name, $StepIndex, $StepStatus, $Message) }
     function Write-Information { param($MessageData) }
+    function Write-LogMessage { param($headers, $API, $tenant, $message, $Sev, $LogData) }
 
     . $FunctionPath
 
@@ -95,6 +96,16 @@ Describe 'Push-CIPPOffboardingTask live progress' {
         Should -Invoke Set-CIPPAsyncDeploymentStep -Times 1 -Exactly -ParameterFilter {
             $StepStatus -eq 'failed' -and $Message -eq 'Failed to execute Set-CIPPSignInState : boom'
         }
+    }
+
+    It 'refuses a cmdlet that is not in the CIPPCore module' {
+        function Remove-OutsideCore { param($userid, $tenantFilter) $global:CippTestResult = 'ran' }
+        $global:CippTestResult = $null
+
+        $Result = Push-CIPPOffboardingTask -Item (New-TaskItem -Cmdlet 'Remove-OutsideCore')
+
+        $global:CippTestResult | Should -BeNullOrEmpty
+        $Result | Should -Be 'Failed to execute Remove-OutsideCore : Cmdlet Remove-OutsideCore does not exist'
     }
 
     It 'leaves progress alone when the task carries no job id' {
